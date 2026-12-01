@@ -1,44 +1,90 @@
 """Сегментация руки на кадре.
 
-Шаги:
-1. Маска кожи: порог Оцу по каналу Cr пространства YCrCb.
-2. Морфология: раскрытие (шум) и закрытие (мелкие разрывы).
-3. Выбор руки: самая крупная связная область кожи (рука обычно ближе к камере, чем лицо).
+Шаги (функция segment):
+1. Кадр уменьшается до ширины WORK_W.
+2. Маска кожи (skin_mask).
+   - Баланс белого по гипотезе «серого мира» (gray_world): каждый канал делится на своё
+     среднее по наименее насыщенным пикселям. Тёплый свет окрашивает всю сцену, и бежевая
+     стена по Cr почти не отличается от кожи; после баланса различие «кожа краснее фона»
+     остаётся, а общий оттенок уходит.
+   - Пиксели с невозможной для кожи цветностью не участвуют ни в пороге, ни в маске:
+     слишком красные (R > 2.1 G — красная дверь) и со слишком малой долей синего
+     (B < 0.64 G — рыжее дерево). Иначе Оцу отделяет их от всего кадра вместе с рукой.
+   - Порог Оцу по каналу Cr пространства YCrCb (не ниже CR_MIN_THR), затем раскрытие
+     (шум) и закрытие (мелкие разрывы).
+3. Выбор руки (select_hand): самая крупная связная область кожи (рука обычно ближе к
+   камере, чем лицо). Не рассматриваются области, которые по среднему цвету не кожа,
+   и области, проходящие через весь кадр от края до края (плечо у камеры, дверь).
    Если крупных областей несколько, каскады Хаара (Виола—Джонс) ищут лицо, и область,
    пересекающаяся с лицом, исключается. Каскады есть в пакете opencv-contrib-python;
    без него остаётся правило «самая крупная область».
    Если рядом с рукой (щель до BRIDGE_GAP px) есть ещё крупная область кожи — кисть,
    отрезанная ремешком часов или браслетом, — области соединяются мостом.
-4. Центр ладони и её радиус r: максимум distance transform. Если видно, откуда рука
+4. Уточнение по собственному цвету руки (refine_hand): гауссианы цвета кожи (ядро руки)
+   и фона (кольцо вокруг) в цветности log(R/G), log(B/G), не зависящей от яркости;
+   пиксели рядом с рукой относятся к ближайшей модели. Так в руку возвращаются ладонь
+   и запястье в тени.
+5. Центр ладони и её радиус r: максимум distance transform. Если видно, откуда рука
    входит в кадр (край кадра или граница с тёмным рукавом), центр ищется по профилю
    толщины вдоль руки: от дальнего конца (кончиков пальцев) толщина растёт до ладони,
    падает на запястье и снова растёт на предплечье, которое ближе к камере может быть
    толще кисти. Ладонь — первый пик перед провалом запястья.
-5. Отрезание предплечья. Вырезаем круг радиуса CUT_R*r вокруг центра ладони и смотрим
-   на оставшиеся выступы. Пальцы тонкие, предплечье толстое (> FOREARM_THICK*r) и либо
-   уходит за край кадра, либо упирается в рукав (за его концом темнее фона). Такой выступ
-   удаляем.
+6. Отрезание предплечья (cut_forearm). Вырезаем круг радиуса CUT_R*r вокруг центра ладони
+   и смотрим на оставшиеся выступы. Пальцы тонкие, предплечье толстое (> FOREARM_THICK*r)
+   и либо уходит за край кадра, либо упирается в рукав (за его концом темнее фона).
+   Такой выступ удаляем.
    Если центр ладони попал на предплечье (ядро касается края, а вдали от края есть
    толстый выступ — это кисть), переносим центр в этот выступ и повторяем.
+7. Заливка теневых дырок (fill_shadow_holes): дырка, которая по цвету ближе к коже, чем
+   к фону, — тень в щели между согнутыми пальцами; её заливаем. Дырка, сквозь которую
+   виден фон (кольцо «ОК»), остаётся.
+8. Проверка кандидата: если оставшаяся кисть упирается в край кадра на длине больше
+   BORDER_CUT*r, это не рука с жестом (например, плечо у камеры) — шаги 3–7 повторяются
+   для следующей по размеру области кожи, если она не меньше CAND_MIN_FRAC от первой
+   и не лицо. Всего пробуется до MAX_CANDIDATES областей; если не подошла ни одна,
+   возвращается первая.
 """
 import cv2
 import numpy as np
 
+# кадр
 WORK_W = 640            # ширина, до которой уменьшаем кадр
-CR_MIN_THR = 135        # нижняя граница порога по Cr (защита, если руки нет)
+
+# маска кожи
+CR_MIN_THR = 130        # нижняя граница порога по Cr после баланса белого (защита, если руки нет)
+WB_SAT_PCT = 80         # баланс белого — по 80% наименее насыщенных пикселей
+RG_MAX = 0.75           # log(R/G) выше — не кожа: слишком красное (R > 2.1 G; у кожи в датасете R < 1.8 G)
+BG_MIN = -0.45          # log(B/G) ниже — не кожа: слишком мало синего (рыжее дерево; у кожи в датасете > -0.45 в 99.9%)
+
+# выбор руки
 MIN_AREA_FRAC = 0.005   # минимальная доля кадра для области-кандидата
-CUT_R = 1.6             # радиус круга вокруг ладони, за которым ищем предплечье (в r)
-FOREARM_THICK = 0.55    # выступ толще этого (в r) считаем предплечьем
-SLEEVE_DARK = 0.75      # «рукав» — темнее, чем SLEEVE_DARK * медиана яркости фона
+BG_COMP_MIN = -0.38     # область со средним log(B/G) ниже — не рука (у руки в датасете -0.1...-0.3)
 FACE_SECOND_FRAC = 0.3  # ищем лицо, если вторая область кожи >= этой доли от первой
 FACE_OVERLAP = 0.3      # область — лицо, если такая её доля внутри найденного лица
+FACE_SCALE = 0.5        # лица ищем на кадре, уменьшенном вдвое (быстрее в ~4 раза)
 FACE_MIN_NEIGHBORS = 8  # строже стандартных 5: профильный каскад иначе срабатывает на руках
 BRIDGE_GAP = 20         # px: максимальная щель (ремешок часов), через которую соединяем
 BRIDGE_MIN_FRAC = 0.4   # соединяем области не меньше этой доли от руки (часть за ремешком ~0.6, обрывки шарфа <= 0.21)
+MAX_CANDIDATES = 3      # сколько областей кожи пробуем как руку
+CAND_MIN_FRAC = 0.25    # следующая область должна быть не меньше этой доли от первой
+BORDER_CUT = 1.0        # кисть, касающаяся края кадра на длине больше r, обрезана кадром — не рука
+
+# уточнение по цвету руки
+REFINE_RING = 0.3       # окрестность руки (в r), в которой работает уточнение по цвету
+REFINE_MAX_D2 = 16.0    # и не дальше 4 сигм от цвета ядра руки
+
+# ладонь и предплечье
+CUT_R = 1.6             # радиус круга вокруг ладони, за которым ищем предплечье (в r)
+FOREARM_THICK = 0.55    # выступ толще этого (в r) считаем предплечьем
+SLEEVE_DARK = 0.75      # «рукав» — темнее, чем SLEEVE_DARK * медиана яркости фона
 PROFILE_BIN = 4         # px: шаг профиля толщины вдоль руки
 PROFILE_DIP = 0.88      # провал запястья: толщина ниже этой доли от пика ладони
 CONTACT_MIN = 25        # px: минимальная длина границы с рукавом
 SLEEVE_MIN_AREA = 0.02  # рукав — тёмная область не меньше этой доли кадра (не ремешок часов)
+
+# дырки
+HOLE_SKIN_T = 0.3       # дырка, по цвету ближе к коже, чем это (0 — фон, 1 — кожа), — тень, заливаем
+
 _K5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 
 _CASCADES = None
@@ -58,17 +104,23 @@ def face_cascades():
 
 
 def detect_faces(bgr):
-    """Прямоугольники лиц (x, y, w, h): анфас, профиль и профиль на отражённом кадре."""
-    gray = cv2.equalizeHist(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
+    """Прямоугольники лиц (x, y, w, h): анфас, профиль и профиль на отражённом кадре.
+
+    Ищем на кадре, уменьшенном вдвое (FACE_SCALE): каскады — самая дорогая часть кадра,
+    а лицо, которое может помешать руке, всё равно крупное.
+    """
+    small = cv2.resize(bgr, None, fx=FACE_SCALE, fy=FACE_SCALE, interpolation=cv2.INTER_AREA)
+    gray = cv2.equalizeHist(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
     w_img = gray.shape[1]
+    ms = int(round(40 * FACE_SCALE))
     boxes = []
     for name, casc in face_cascades():
-        for (x, y, w, h) in casc.detectMultiScale(gray, 1.1, FACE_MIN_NEIGHBORS, minSize=(40, 40)):
+        for (x, y, w, h) in casc.detectMultiScale(gray, 1.1, FACE_MIN_NEIGHBORS, minSize=(ms, ms)):
             boxes.append((x, y, w, h))
         if "profile" in name:
-            for (x, y, w, h) in casc.detectMultiScale(cv2.flip(gray, 1), 1.1, FACE_MIN_NEIGHBORS, minSize=(40, 40)):
+            for (x, y, w, h) in casc.detectMultiScale(cv2.flip(gray, 1), 1.1, FACE_MIN_NEIGHBORS, minSize=(ms, ms)):
                 boxes.append((w_img - x - w, y, w, h))
-    return boxes
+    return [tuple(int(round(v / FACE_SCALE)) for v in b) for b in boxes]
 
 
 def background_brightness(bgr, skin):
@@ -97,20 +149,103 @@ def resize_work(bgr, width=WORK_W):
     return cv2.resize(bgr, (width, int(round(h * width / w))), interpolation=cv2.INTER_AREA)
 
 
+def chroma(bgr):
+    """Цветность, не зависящая от яркости: log(R/G) и log(B/G), сглаженные."""
+    f = bgr.astype(np.float32) + 1.0
+    rg = cv2.GaussianBlur(np.log(f[..., 2] / f[..., 1]), (5, 5), 0)
+    bg = cv2.GaussianBlur(np.log(f[..., 0] / f[..., 1]), (5, 5), 0)
+    return rg, bg
+
+
+def gray_world(bgr):
+    """Баланс белого по гипотезе «серого мира»: средний цвет сцены считаем серым.
+
+    Тёплый свет окрашивает всю сцену: бежевая стена становится по Cr почти как кожа.
+    Делим каждый канал на его среднее — оттенок освещения уходит, а различие
+    «кожа краснее фона» остаётся. При нейтральном свете (белая стена) кадр почти не меняется.
+    Среднее считаем без сильно окрашенных пикселей (рука, красная дверь),
+    чтобы они не сдвигали оценку освещения.
+    """
+    s = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)[..., 1]
+    hist = np.cumsum(cv2.calcHist([s], [0], None, [256], [0, 256]).ravel())
+    sel = (s <= int(np.searchsorted(hist, hist[-1] * WB_SAT_PCT / 100))).astype(np.uint8)
+    m = np.array(cv2.mean(bgr, mask=sel)[:3]) + 1.0
+    return cv2.multiply(bgr, tuple((m.mean() / m).tolist()) + (1.0,), dtype=cv2.CV_8U)
+
+
 def skin_mask(bgr):
-    """Бинарная маска кожи и использованный порог по Cr."""
-    cr = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)[..., 1]
+    """Бинарная маска кожи и использованный порог по Cr (после баланса белого).
+
+    Пиксели слишком красные для кожи (тёмно-красная дверь, R > 2.1 G) не участвуют ни в пороге
+    Оцу, ни в маске: иначе Оцу отделяет их от всего остального кадра вместе с рукой.
+    """
+    cr = cv2.cvtColor(gray_world(bgr), cv2.COLOR_BGR2YCrCb)[..., 1]
     cr = cv2.GaussianBlur(cr, (5, 5), 0)
-    thr, _ = cv2.threshold(cr, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    b, g, r = (bgr[..., i].astype(np.float32) + 1.0 for i in range(3))
+    allowed = (r <= np.exp(RG_MAX) * g) & (b >= np.exp(BG_MIN) * g)
+    vals = cr[allowed]
+    if vals.size < 100:
+        return np.zeros(cr.shape, np.uint8), float(CR_MIN_THR)
+    thr, _ = cv2.threshold(vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     thr = max(thr, CR_MIN_THR)
-    mask = np.where(cr > thr, 255, 0).astype(np.uint8)
+    mask = np.where((cr > thr) & allowed, 255, 0).astype(np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, _K5)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _K5)
     return mask, thr
 
 
-def select_hand(skin, bgr):
-    """Область кожи, которая является рукой: самая крупная, но не лицо."""
+def refine_hand(hand, bgr):
+    """Уточнение руки по её собственному цвету (адаптивная модель кожи).
+
+    Цвет кожи в кадре оцениваем по ядру найденной руки, цвет фона — по кольцу вокруг неё;
+    оба — гауссианы в цветности (log R/G, log B/G), которая не зависит от яркости.
+    Пиксель рядом с рукой относим к коже, если он ближе к модели кожи, чем к модели фона
+    (квадратичный дискриминант). Так возвращаются ладонь и запястье в тени, у которых Cr
+    падает до уровня бежевой стены, и отсекается стена, если порог по Cr её захватил.
+    """
+    r = cv2.distanceTransform(hand, cv2.DIST_L2, 5).max()
+    k = int(max(REFINE_RING * r, 10)) | 1
+    # всё считаем в прямоугольнике вокруг руки — так в несколько раз быстрее
+    x, y, w, h = cv2.boundingRect(hand)
+    H, W = hand.shape
+    x0, y0, x1, y1 = max(x - k - 3, 0), max(y - k - 3, 0), min(x + w + k + 3, W), min(y + h + k + 3, H)
+    hb = hand[y0:y1, x0:x1]
+    rg, bg = chroma(bgr[y0:y1, x0:x1])
+    X = np.dstack([rg, bg]).astype(np.float64)
+    core = cv2.erode(hb, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    roi = cv2.dilate(hb, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1)))
+    ring = (roi > 0) & (cv2.dilate(hb, _K5) == 0)
+    if np.count_nonzero(core) < 200 or np.count_nonzero(ring) < 200:
+        return hand
+
+    def gauss(mask):
+        v = X[mask]
+        cov = np.cov(v.T) + np.eye(2) * 1e-4
+        return v.mean(0), np.linalg.inv(cov), np.log(np.linalg.det(cov))
+
+    def score(m):  # -2 log правдоподобия (без константы)
+        mu, icov, logdet = m
+        d = X - mu
+        return np.einsum("...i,ij,...j->...", d, icov, d) + logdet
+
+    s_skin, s_bg = score(gauss(core > 0)), score(gauss(ring))
+    new = np.where((roi > 0) & (s_skin < s_bg) & (s_skin < REFINE_MAX_D2), 255, 0).astype(np.uint8)
+    new = cv2.morphologyEx(new, cv2.MORPH_OPEN, _K5)
+    new = cv2.morphologyEx(new, cv2.MORPH_CLOSE, _K5)
+    # оставляем только то, что связано с ядром руки
+    n, lab, _, _ = cv2.connectedComponentsWithStats(new | core, connectivity=8)
+    keep = np.unique(lab[core > 0])
+    keep = keep[keep > 0]
+    out = np.zeros_like(hand)
+    out[y0:y1, x0:x1] = np.where(np.isin(lab, keep), 255, 0)
+    return out if np.count_nonzero(out) >= 0.5 * np.count_nonzero(hand) else hand
+
+
+def select_hand(skin, bgr, faces=None):
+    """Область кожи, которая является рукой: самая крупная, но не лицо.
+
+    faces — функция без аргументов, возвращающая лица (чтобы искать их не больше раза за кадр).
+    """
     n, lab, st, _ = cv2.connectedComponentsWithStats(skin, connectivity=8)
     if n <= 1:
         return None
@@ -118,8 +253,20 @@ def select_hand(skin, bgr):
              if st[i, cv2.CC_STAT_AREA] >= MIN_AREA_FRAC * skin.size]
     if not order:
         return None
+    # не рука: по среднему цвету не кожа (рыжая дверь, мебель) ...
+    _, bg = chroma(bgr)
+    order = [i for i in order if bg[lab == i].mean() >= BG_COMP_MIN] or order
+    # ... или проходит через весь кадр от края до края (плечо у камеры, дверь):
+    # у руки с видимой кистью один конец — кончики пальцев — внутри кадра
+    H, W = skin.shape
+
+    def through(i):
+        x, y, w, h = st[i, :4]
+        return (y <= 1 and y + h >= H - 1) or (x <= 1 and x + w >= W - 1)
+
+    order = [i for i in order if not through(i)] or order
     if len(order) > 1 and st[order[1], cv2.CC_STAT_AREA] >= FACE_SECOND_FRAC * st[order[0], cv2.CC_STAT_AREA]:
-        faces = detect_faces(bgr)
+        faces = (faces or (lambda: detect_faces(bgr)))()
         if faces:
             face = np.zeros(skin.shape, np.uint8)
             for (x, y, w, h) in faces:
@@ -369,15 +516,81 @@ def segment(bgr):
     """Полная сегментация. Возвращает dict или None, если рука не найдена."""
     img = resize_work(bgr)
     skin, thr = skin_mask(img)
-    hand = select_hand(skin, img)
-    if hand is None:
-        return None
     V, bg_v = background_brightness(img, skin)
-    hand, removed, c, r = cut_forearm(hand, V, bg_v)
-    if hand is None:
-        return None
-    return {"img": img, "skin": skin, "mask": hand, "removed": removed,
-            "center": c, "radius": r, "thr": thr}
+    rest, first, best, face = skin.copy(), None, None, None
+    cache = []
+
+    def faces():  # каскады Хаара — самая дорогая часть, ищем лица не больше раза за кадр
+        if not cache:
+            cache.append(detect_faces(img))
+        return cache[0]
+
+    for _ in range(MAX_CANDIDATES):
+        cand = select_hand(rest, img, faces)
+        if cand is None:
+            break
+        area = np.count_nonzero(cand)
+        if first is None:
+            first = area
+        else:
+            if area < CAND_MIN_FRAC * first:
+                break
+            if face is None:  # запасной кандидат не должен быть лицом
+                face = np.zeros(skin.shape, np.uint8)
+                for (x, y, w, h) in faces():
+                    cv2.rectangle(face, (int(x - 0.2 * w), int(y - 0.2 * h)),
+                                  (int(x + 1.2 * w), int(y + 1.5 * h)), 255, -1)
+            if np.count_nonzero((cand > 0) & (face > 0)) >= FACE_OVERLAP * area:
+                rest[cand > 0] = 0
+                continue
+        hand, removed, c, r = cut_forearm(refine_hand(cand, img), V, bg_v)
+        hand = fill_shadow_holes(hand, img)
+        res = {"img": img, "skin": skin, "mask": hand, "removed": removed,
+               "center": c, "radius": r, "thr": thr}
+        if best is None:
+            best = res
+        if border_contact(hand) <= BORDER_CUT * r:
+            return res
+        # кисть обрезана краем кадра — это не рука с жестом (плечо у камеры), пробуем следующую область
+        rest[cand > 0] = 0
+    return best
+
+
+def fill_shadow_holes(hand, bgr):
+    """Заливает дырки маски, которые по цвету — тень на коже, а не фон.
+
+    Между согнутыми пальцами бывают щели в тени, которые не проходят порог кожи; внутри руки
+    получаются дырки, а дырка — главный признак «ОК» (кольцо). В кольце «ОК» виден фон, и по
+    цветности log(R/G) дырка как фон вокруг руки. Щель в тени — наполовину кожа.
+    Положение дырки на шкале «фон (0) — кожа (1)» и решает.
+    """
+    cnts, hier = cv2.findContours(hand, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    if hier is None or not (hier[0][:, 3] >= 0).any():
+        return hand
+    rg, _ = chroma(bgr)
+    core = cv2.erode(hand, _K5) > 0
+    ring = (cv2.dilate(hand, np.ones((25, 25), np.uint8)) > 0) & (cv2.dilate(hand, _K5) == 0)
+    if not core.any() or not ring.any():
+        return hand
+    rg_skin, rg_bg = float(np.median(rg[core])), float(np.median(rg[ring]))
+    if rg_skin - rg_bg < 0.05:
+        return hand
+    out = hand.copy()
+    for cnt, h in zip(cnts, hier[0]):
+        if h[3] < 0:
+            continue
+        hole = np.zeros_like(hand)
+        cv2.drawContours(hole, [cnt], -1, 255, -1)
+        hole = (hole > 0) & (hand == 0)
+        if hole.any() and (rg[hole].mean() - rg_bg) / (rg_skin - rg_bg) > HOLE_SKIN_T:
+            out[hole] = 255
+    return out
+
+
+def border_contact(mask, margin=2):
+    """Сколько пикселей маски лежит в полосе шириной margin у края кадра (на одну полосу)."""
+    return (np.count_nonzero(mask[:margin]) + np.count_nonzero(mask[-margin:])
+            + np.count_nonzero(mask[:, :margin]) + np.count_nonzero(mask[:, -margin:])) / margin
 
 
 def draw(seg):
