@@ -146,7 +146,7 @@ def main():
     print(df["cls"].value_counts().reindex(CLASS_ORDER).to_string(), "\n")
 
     report = []
-    best_name, best_acc, best_pred = None, -1, None
+    best_name, best_acc, best_score, best_pred = None, -1, -1, None
     for name, model in models().items():
         acc, sd, f1, pred = cv_stratified(model, X, y, ysub)
         acc_v, per_view = cv_new_view(model, X, y, ysub, view)
@@ -155,8 +155,11 @@ def main():
                 f"новый ракурс: {acc_v:.3f} ({pv})")
         print(line)
         report.append(line)
-        if acc > best_acc:
-            best_name, best_acc, best_pred = name, acc, pred
+        # итоговую модель выбираем по среднему двух оценок (5-fold оптимистичен) и только
+        # среди моделей с вероятностями: по ним демо считает уверенность и порог «Не уверен»
+        score = (acc + acc_v) / 2
+        if hasattr(model, "predict_proba") and score > best_score:
+            best_name, best_acc, best_score, best_pred = name, acc, score, pred
 
     save_confusion(y, best_pred, out / "confusion.png")
     print(f"\nЛучшая модель: {best_name}. Матрица ошибок: {out / 'confusion.png'}")

@@ -31,9 +31,15 @@ N_FD = 10              # число Фурье-дескрипторов (k = 2..
 N_FING = 5             # максимум пальцев в признаках
 CIRCLES = (1.4, 1.8, 2.2, 2.6, 3.0)
 FINGER_MIN_REACH = 1.9  # палец должен доставать дальше этого (в r)
+SPLIT_RADII = (1.8, 2.0, 2.2)  # радиусы (в r), на которых ищем распад выступа на пальцы
 HOLE_MIN_AREA = 0.05    # минимальная площадь отверстия (в r^2)
 WRIST_EXCLUDE_DEG = 45  # выступы ближе этого угла к запястью — не пальцы
 WRIST_MIN_BASE = 0.8    # минимальная ширина основания обрубка запястья (в r)
+WRIST_KEEP = 1.6        # за центром ладони к запястью оставляем не дальше этого (в r), как CUT_R
+
+
+# координаты холста относительно центра ладони (для trim_wrist)
+_GY, _GX = (np.mgrid[:CANVAS, :CANVAS] - CANVAS / 2).astype(np.float32)
 
 
 # ---------------------------------------------------------------- геометрия
@@ -177,6 +183,36 @@ def skeleton_points(skel):
 
 
 # ---------------------------------------------------------------- признаки
+def split_fingers(part, C):
+    """Делит выступ на пальцы, если их соединяют согнутые пальцы.
+
+    Когда ладонь к камере, а остальные пальцы согнуты («Коза», «Позвони мне»), костяшки
+    согнутых пальцев тоже выходят за круг CUT_R*r и соединяют вытянутые пальцы в один выступ
+    с одной верхушкой. Отодвигаем круг (SPLIT_RADII): если выступ распадается на несколько
+    длинных частей, каждая — отдельный палец (основание — там, где он отделился).
+    """
+    for k in SPLIT_RADII:
+        cut = part.copy()
+        cv2.circle(cut, (int(C[0]), int(C[1])), int(k * R0), 0, -1)
+        n, lab, st, _ = cv2.connectedComponentsWithStats(cut, connectivity=8)
+        subs = []
+        for i in range(1, n):
+            ys, xs = np.nonzero(lab == i)
+            if st[i, cv2.CC_STAT_AREA] < 0.05 * R0 * R0:
+                continue
+            if np.hypot(xs - C[0], ys - C[1]).max() / R0 >= FINGER_MIN_REACH + 0.3:
+                subs.append(i)
+        if len(subs) >= 2:
+            # каждому пальцу возвращаем его часть внутри отодвинутого круга (до CUT_R): ближайшую по маске
+            dist = []
+            for i in subs:
+                d = cv2.distanceTransform(np.where(lab == i, 0, 255).astype(np.uint8), cv2.DIST_L2, 3)
+                dist.append(d)
+            near = np.argmin(np.stack(dist), axis=0)
+            return [np.where((part > 0) & (near == j), 255, 0).astype(np.uint8) for j in range(len(subs))]
+    return [part]
+
+
 def finger_info(m, u):
     """Выступы-пальцы на нормированной маске. Возвращает список словарей."""
     C = np.array([CANVAS / 2, CANVAS / 2])
@@ -184,11 +220,13 @@ def finger_info(m, u):
     outside = m.copy()
     cv2.circle(outside, (int(C[0]), int(C[1])), int(CUT_R * R0), 0, -1)
     n, lab, st, _ = cv2.connectedComponentsWithStats(outside, connectivity=8)
-    fingers = []
+    parts = []
     for i in range(1, n):
         if st[i, cv2.CC_STAT_AREA] < 0.15 * R0 * R0:
             continue
-        part = np.where(lab == i, 255, 0).astype(np.uint8)
+        parts.extend(split_fingers(np.where(lab == i, 255, 0).astype(np.uint8), C))
+    fingers = []
+    for part in parts:
         ys, xs = np.nonzero(part)
         pts = np.stack([xs, ys], 1).astype(float) - C
         d = np.linalg.norm(pts, axis=1)
@@ -205,7 +243,7 @@ def finger_info(m, u):
         base_ang = np.arctan2(fwd[0] * base[1] - fwd[1] * base[0], np.dot(fwd, base))
         fingers.append({"angle": ang, "reach": reach, "thick": thick, "tip": tip + C,
                         "base": base + C, "base_angle": base_ang, "base_width": len(base_px) / 4.0 / R0,
-                        "area": st[i, cv2.CC_STAT_AREA] / R0 ** 2})
+                        "area": np.count_nonzero(part) / R0 ** 2})
     return fingers
 
 
@@ -226,11 +264,28 @@ def moments_stats(x):
     return [mu, sd, float(np.mean(z ** 3)), float(np.mean(z ** 4))]
 
 
+def trim_wrist(m, u, C):
+    """Отрезает запястье на фиксированном расстоянии WRIST_KEEP*r за центром ладони.
+
+    Сколько запястья остаётся после отрезания предплечья, зависит от одежды: с рукавом —
+    кусок до манжеты, с голой рукой — почти ничего. К жесту это отношения не имеет, поэтому
+    режем всегда одинаково: всё, что дальше WRIST_KEEP*r от центра в сторону запястья.
+    """
+    back = _GX * u[0] + _GY * u[1]
+    t = np.where(back > WRIST_KEEP * R0, 0, m).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(t, connectivity=8)
+    if n <= 1:
+        return m
+    i = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
+    return np.where(lab == i, m, 0).astype(m.dtype)
+
+
 def extract(seg, return_debug=False):
     """Вектор признаков (np.ndarray) и их имена. seg — результат segment.segment()."""
     u = wrist_direction(seg)
     m = normalize(seg)
     C = np.array([CANVAS / 2, CANVAS / 2])
+    m = trim_wrist(m, u, C)
     f, names = [], []
 
     def add(name, val):
