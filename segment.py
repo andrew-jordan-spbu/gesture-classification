@@ -79,6 +79,8 @@ BORDER_CUT = 1.0        # кисть, касающаяся края кадра �
 # уточнение по цвету руки
 REFINE_RING = 0.3       # окрестность руки (в r), в которой работает уточнение по цвету
 REFINE_MAX_D2 = 16.0    # и не дальше 4 сигм от цвета ядра руки
+REFINE_MAX_AREA_RATIO = 1.35  # допустимый рост площади маски
+REFINE_MAX_CENTER_SHIFT = 0.6  # допустимое смещение центра в радиусах ладони
 
 # ладонь и предплечье
 CUT_R = 1.6             # радиус круга вокруг ладони, за которым ищем предплечье (в r)
@@ -258,7 +260,7 @@ def skin_mask(bgr, return_wb=False):
     return (mask, thr, wb, wb_bg) if return_wb else (mask, thr)
 
 
-def refine_hand(hand, bgr):
+def refine_hand(hand, bgr, *, guard_refinement=False):
     """Уточнение руки по её собственному цвету (адаптивная модель кожи).
 
     Цвет кожи в кадре оцениваем по ядру найденной руки, цвет фона — по кольцу вокруг неё;
@@ -267,7 +269,8 @@ def refine_hand(hand, bgr):
     (квадратичный дискриминант). Так возвращаются ладонь и запястье в тени, у которых Cr
     падает до уровня бежевой стены, и отсекается стена, если порог по Cr её захватил.
     """
-    r = cv2.distanceTransform(hand, cv2.DIST_L2, 5).max()
+    distance = cv2.distanceTransform(hand, cv2.DIST_L2, 5)
+    r = distance.max()
     k = int(max(REFINE_RING * r, 10)) | 1
     # всё считаем в прямоугольнике вокруг руки — так в несколько раз быстрее
     x, y, w, h = cv2.boundingRect(hand)
@@ -302,7 +305,19 @@ def refine_hand(hand, bgr):
     keep = keep[keep > 0]
     out = np.zeros_like(hand)
     out[y0:y1, x0:x1] = np.where(np.isin(lab, keep), 255, 0)
-    return out if np.count_nonzero(out) >= 0.5 * np.count_nonzero(hand) else hand
+    original_area = cv2.countNonZero(hand)
+    refined_area = cv2.countNonZero(out)
+    if refined_area < 0.5 * original_area:
+        return hand
+    if guard_refinement:
+        if refined_area > REFINE_MAX_AREA_RATIO * original_area:
+            return hand
+        _, _, _, center = cv2.minMaxLoc(distance)
+        refined_center, _ = palm(out)
+        shift = np.linalg.norm(np.asarray(center) - refined_center)
+        if shift > REFINE_MAX_CENTER_SHIFT * r:
+            return hand
+    return out
 
 
 def select_hand(skin, bgr, faces=None, bg=None):
@@ -578,7 +593,7 @@ def cut_forearm(hand, V=None, bg_v=None):
     return hand, np.zeros_like(hand), c, r
 
 
-def segment(bgr):
+def segment(bgr, *, guard_refinement=False):
     """Полная сегментация. Возвращает dict или None, если рука не найдена."""
     img = resize_work(bgr)
     skin, thr, wb, wb_bg = skin_mask(img, return_wb=True)
@@ -610,7 +625,8 @@ def segment(bgr):
             if np.count_nonzero((cand > 0) & (face > 0)) >= FACE_OVERLAP * area:
                 rest[cand > 0] = 0
                 continue
-        hand, removed, c, r = cut_forearm(refine_hand(cand, img), V, bg_v)
+        refined = refine_hand(cand, img, guard_refinement=guard_refinement)
+        hand, removed, c, r = cut_forearm(refined, V, bg_v)
         hand = fill_shadow_holes(hand, img, rg_img)
         res = {"img": img, "skin": skin, "mask": hand, "removed": removed,
                "center": c, "radius": r, "thr": thr}
