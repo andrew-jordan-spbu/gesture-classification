@@ -32,7 +32,7 @@ LOST_FRAMES = 8      # столько кадров без руки — сбра�
 
 
 class Demo:
-    def __init__(self, model_path="model.joblib", threshold=0.4):
+    def __init__(self, model_path="model.joblib", threshold=0.4, *, guard_refinement=False):
         bundle = joblib.load(model_path)
         self.model = bundle["model"]
         if hasattr(self.model, "n_jobs"):
@@ -40,6 +40,7 @@ class Demo:
         self.classes = bundle["classes"]
         self.names = bundle["names"]
         self.threshold = threshold
+        self.guard_refinement = guard_refinement
         self.mirror = True
         self.ema = None
         self.lost = 0
@@ -58,7 +59,7 @@ class Demo:
 
     def step(self, frame):
         t0 = time.time()
-        seg = S.segment(frame)
+        seg = S.segment(frame, guard_refinement=self.guard_refinement)
         dbg = None
         if seg is None:
             self.lost += 1
@@ -139,9 +140,11 @@ def main():
     ap.add_argument("--camera", type=int, default=0)
     ap.add_argument("--model", default="model.joblib")
     ap.add_argument("--threshold", type=float, default=0.4)
+    ap.add_argument("--guard-refinement", action="store_true",
+                    help="отклонять уточнение при чрезмерном росте или смещении маски")
     args = ap.parse_args()
 
-    demo = Demo(args.model, args.threshold)
+    demo = Demo(args.model, args.threshold, guard_refinement=args.guard_refinement)
     cap = cv2.VideoCapture(args.camera)
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)

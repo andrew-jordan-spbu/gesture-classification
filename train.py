@@ -48,7 +48,7 @@ CLASS_ORDER = list(CLASS_NAMES)
 warnings.filterwarnings("ignore", message="The least populated class in y")
 
 
-def build_features(root: Path, cache: Path, rebuild: bool):
+def build_features(root: Path, cache: Path, rebuild: bool, *, guard_refinement=False):
     if cache.exists() and not rebuild:
         return pd.read_csv(cache)
     rows, names = [], None
@@ -56,7 +56,7 @@ def build_features(root: Path, cache: Path, rebuild: bool):
     t0 = time.time()
     for f in files:
         cls, var, hand, side = f.stem.split("__")[:4]
-        seg = S.segment(cv2.imread(str(f)))
+        seg = S.segment(cv2.imread(str(f)), guard_refinement=guard_refinement)
         if seg is None:
             print(f"  рука не найдена: {f.name}")
             continue
@@ -132,11 +132,15 @@ def main():
     ap.add_argument("--data", default="data/raw")
     ap.add_argument("--rebuild", action="store_true")
     ap.add_argument("--out", default="results")
+    ap.add_argument("--guard-refinement", action="store_true",
+                    help="отклонять уточнение при чрезмерном росте или смещении маски")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(exist_ok=True)
 
-    df = build_features(Path(args.data), out / "features.csv", args.rebuild)
+    cache_name = "features-guarded.csv" if args.guard_refinement else "features.csv"
+    df = build_features(Path(args.data), out / cache_name, args.rebuild,
+                        guard_refinement=args.guard_refinement)
     feat_cols = list(df.columns[5:])
     X = df[feat_cols].to_numpy(float)
     y = df["cls"].to_numpy()
