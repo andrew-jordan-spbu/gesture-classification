@@ -3,15 +3,21 @@
 Шаги (функция segment):
 1. Кадр уменьшается до ширины WORK_W.
 2. Маска кожи (skin_mask).
-   - Баланс белого по гипотезе «серого мира» (gray_world): каждый канал делится на своё
-     среднее по наименее насыщенным пикселям. Тёплый свет окрашивает всю сцену, и бежевая
-     стена по Cr почти не отличается от кожи; после баланса различие «кожа краснее фона»
-     остаётся, а общий оттенок уходит.
-   - Пиксели с невозможной для кожи цветностью не участвуют ни в пороге, ни в маске:
-     слишком красные (R > 2.1 G — красная дверь) и со слишком малой долей синего
-     (B < 0.64 G — рыжее дерево). Иначе Оцу отделяет их от всего кадра вместе с рукой.
+   - Локальный баланс белого по гипотезе «серого мира» (gray_world): цвет освещения
+     в каждой точке — средний цвет ненасыщенных пикселей в широкой окрестности, каждый
+     канал делится на свою оценку. Тёплый свет окрашивает сцену (бежевая стена по Cr почти
+     как кожа), а лампа сбоку освещает стену неравномерно; после баланса различие
+     «кожа краснее фона» остаётся, а оттенок и перепад освещения уходят.
+   - Два прохода: найденная в первом проходе кожа исключается из оценки освещения во
+     втором — иначе светлая рука сама входит в «серое» и баланс гасит её цвет.
+   - Слишком красные относительно сцены пиксели (R > e^RG_MAX * G — красная дверь) не
+     участвуют ни в пороге, ни в маске: иначе Оцу отделяет их от всего кадра вместе с рукой.
    - Порог Оцу по каналу Cr пространства YCrCb (не ниже CR_MIN_THR), затем раскрытие
      (шум) и закрытие (мелкие разрывы).
+   - Если в маске есть крупные области, которые заведомо не рука (по среднему цвету не
+     кожа или проходят через весь кадр — дверь, плечо у камеры), их пиксели убираются из
+     гистограммы и порог считается заново: такие области тянут порог вверх, и светлая
+     кисть под него не попадает.
 3. Выбор руки (select_hand): самая крупная связная область кожи (рука обычно ближе к
    камере, чем лицо). Не рассматриваются области, которые по среднему цвету не кожа,
    и области, проходящие через весь кадр от края до края (плечо у камеры, дверь).
@@ -53,12 +59,13 @@ WORK_W = 640            # ширина, до которой уменьшаем �
 # маска кожи
 CR_MIN_THR = 130        # нижняя граница порога по Cr после баланса белого (защита, если руки нет)
 WB_SAT_PCT = 80         # баланс белого — по 80% наименее насыщенных пикселей
-RG_MAX = 0.75           # log(R/G) выше — не кожа: слишком красное (R > 2.1 G; у кожи в датасете R < 1.8 G)
-BG_MIN = -0.45          # log(B/G) ниже — не кожа: слишком мало синего (рыжее дерево; у кожи в датасете > -0.45 в 99.9%)
+WB_SKIN_MARGIN = 15     # px: на столько расширяем найденную кожу, исключая её из оценки освещения
+WB_SIGMA = 0.15         # ширина окна оценки освещения (СКО гауссианы, доля ширины кадра)
+RG_MAX = 1.0            # log(R/G) после баланса белого выше — не кожа: слишком красное (R > 2.7 G; у кожи < 0.9)
 
 # выбор руки
 MIN_AREA_FRAC = 0.005   # минимальная доля кадра для области-кандидата
-BG_COMP_MIN = -0.38     # область со средним log(B/G) ниже — не рука (у руки в датасете -0.1...-0.3)
+BG_COMP_MIN = -0.6      # область со средним log(B/G) после баланса белого ниже — не рука (у руки -0.1...-0.45, у рыжей двери -0.8)
 FACE_SECOND_FRAC = 0.3  # ищем лицо, если вторая область кожи >= этой доли от первой
 FACE_OVERLAP = 0.3      # область — лицо, если такая её доля внутри найденного лица
 FACE_SCALE = 0.5        # лица ищем на кадре, уменьшенном вдвое (быстрее в ~4 раза)
@@ -157,32 +164,45 @@ def chroma(bgr):
     return rg, bg
 
 
-def gray_world(bgr):
-    """Баланс белого по гипотезе «серого мира»: средний цвет сцены считаем серым.
+def gray_world(bgr, exclude=None):
+    """Локальный баланс белого по гипотезе «серого мира».
 
-    Тёплый свет окрашивает всю сцену: бежевая стена становится по Cr почти как кожа.
-    Делим каждый канал на его среднее — оттенок освещения уходит, а различие
-    «кожа краснее фона» остаётся. При нейтральном свете (белая стена) кадр почти не меняется.
-    Среднее считаем без сильно окрашенных пикселей (рука, красная дверь),
-    чтобы они не сдвигали оценку освещения.
+    Тёплый свет окрашивает сцену: бежевая стена становится по Cr почти как кожа.
+    К тому же освещение неравномерно (лампа сбоку): одна часть стены теплее другой,
+    и общий для кадра баланс белого этот перепад не убирает. Поэтому цвет освещения
+    оцениваем в каждой точке — как средний цвет ненасыщенных пикселей вокруг неё
+    (нормированная свёртка с широким гауссовым окном, WB_SIGMA от ширины кадра),
+    и делим каждый канал на свою оценку. Ненасыщенные — WB_SAT_PCT% наименее
+    насыщенных пикселей кадра: рука и яркие предметы в оценку освещения не входят.
     """
+    h, w = bgr.shape[:2]
     s = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)[..., 1]
     hist = np.cumsum(cv2.calcHist([s], [0], None, [256], [0, 256]).ravel())
-    sel = (s <= int(np.searchsorted(hist, hist[-1] * WB_SAT_PCT / 100))).astype(np.uint8)
-    m = np.array(cv2.mean(bgr, mask=sel)[:3]) + 1.0
-    return cv2.multiply(bgr, tuple((m.mean() / m).tolist()) + (1.0,), dtype=cv2.CV_8U)
+    wgt = (s <= int(np.searchsorted(hist, hist[-1] * WB_SAT_PCT / 100))).astype(np.float32)
+    if exclude is not None:
+        wgt[exclude > 0] = 0
+    # считаем на уменьшенном в 8 раз кадре: освещение меняется плавно
+    sm = (max(w // 8, 1), max(h // 8, 1))
+    f = cv2.resize(bgr, sm, interpolation=cv2.INTER_AREA).astype(np.float32)
+    ws = cv2.resize(wgt, sm, interpolation=cv2.INTER_AREA)
+    sig = WB_SIGMA * sm[0]
+    num = cv2.GaussianBlur(f * ws[..., None], (0, 0), sig)
+    den = cv2.GaussianBlur(ws, (0, 0), sig)[..., None] + 1e-3
+    ill = cv2.resize(num / den, (w, h), interpolation=cv2.INTER_LINEAR) + 1.0
+    gain = ill.mean(axis=2, keepdims=True) / ill
+    return np.clip(bgr.astype(np.float32) * gain, 0, 255).astype(np.uint8)
 
 
-def skin_mask(bgr):
-    """Бинарная маска кожи и использованный порог по Cr (после баланса белого).
+def _skin_from_wb(wb, exclude=None):
+    """Маска кожи по Cr кадра после баланса белого и использованный порог.
 
-    Пиксели слишком красные для кожи (тёмно-красная дверь, R > 2.1 G) не участвуют ни в пороге
-    Оцу, ни в маске: иначе Оцу отделяет их от всего остального кадра вместе с рукой.
+    exclude — пиксели, которые не участвуют ни в пороге, ни в маске.
     """
-    cr = cv2.cvtColor(gray_world(bgr), cv2.COLOR_BGR2YCrCb)[..., 1]
-    cr = cv2.GaussianBlur(cr, (5, 5), 0)
-    b, g, r = (bgr[..., i].astype(np.float32) + 1.0 for i in range(3))
-    allowed = (r <= np.exp(RG_MAX) * g) & (b >= np.exp(BG_MIN) * g)
+    cr = cv2.GaussianBlur(cv2.cvtColor(wb, cv2.COLOR_BGR2YCrCb)[..., 1], (5, 5), 0)
+    g, r = wb[..., 1].astype(np.float32) + 1.0, wb[..., 2].astype(np.float32) + 1.0
+    allowed = r <= np.exp(RG_MAX) * g
+    if exclude is not None:
+        allowed &= exclude == 0
     vals = cr[allowed]
     if vals.size < 100:
         return np.zeros(cr.shape, np.uint8), float(CR_MIN_THR)
@@ -192,6 +212,50 @@ def skin_mask(bgr):
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, _K5)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _K5)
     return mask, thr
+
+
+def not_hand_regions(mask, bg):
+    """Области маски, которые заведомо не рука: по среднему цвету не кожа (рыжее дерево:
+    log(B/G) < BG_COMP_MIN) или проходят через весь кадр от края до края (дверь, плечо
+    у камеры). bg — log(B/G) кадра после баланса белого. Возвращает их маску (0/255)."""
+    n, lab, st, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if n <= 1:
+        return np.zeros_like(mask)
+    H, W = mask.shape
+    bad = np.zeros(n, bool)
+    for i in range(1, n):
+        if st[i, cv2.CC_STAT_AREA] < MIN_AREA_FRAC * mask.size:
+            continue
+        x, y, w, h = st[i, :4]
+        through = (y <= 1 and y + h >= H - 1) or (x <= 1 and x + w >= W - 1)
+        bad[i] = through or bg[lab == i].mean() < BG_COMP_MIN
+    return np.where(bad[lab], 255, 0).astype(np.uint8)
+
+
+def skin_mask(bgr, return_wb=False):
+    """Бинарная маска кожи и использованный порог по Cr (после баланса белого).
+
+    Два прохода. Первый: локальный баланс белого и порог — грубая маска кожи. Второй:
+    освещение оценивается заново без этой кожи (с запасом WB_SKIN_MARGIN px), иначе
+    светлая рука сама входит в оценку «серого» и баланс белого гасит её цвет; затем
+    порог по Cr заново.
+    Пиксели слишком красные для кожи (красная дверь, R > e^RG_MAX * G относительно сцены)
+    не участвуют ни в пороге Оцу, ни в маске: иначе Оцу отделяет их от всего кадра
+    вместе с рукой. Если после порога есть крупные области, которые заведомо не рука
+    (not_hand_regions), порог считается заново без них.
+    С return_wb=True возвращает ещё кадр после баланса белого и его log(B/G).
+    """
+    mask, _ = _skin_from_wb(gray_world(bgr))
+    k = 2 * WB_SKIN_MARGIN + 1
+    wb = gray_world(bgr, exclude=cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))))
+    mask, thr = _skin_from_wb(wb)
+    _, wb_bg = chroma(wb)
+    # крупные области, которые заведомо не рука (дверь, плечо у камеры), убираем из гистограммы
+    # и считаем порог заново: иначе они тянут порог Оцу вверх, и светлая кисть под него не попадает
+    bad = not_hand_regions(mask, wb_bg)
+    if bad.any():
+        mask, thr = _skin_from_wb(wb, exclude=cv2.dilate(bad, _K5))
+    return (mask, thr, wb, wb_bg) if return_wb else (mask, thr)
 
 
 def refine_hand(hand, bgr):
@@ -241,10 +305,11 @@ def refine_hand(hand, bgr):
     return out if np.count_nonzero(out) >= 0.5 * np.count_nonzero(hand) else hand
 
 
-def select_hand(skin, bgr, faces=None):
+def select_hand(skin, bgr, faces=None, bg=None):
     """Область кожи, которая является рукой: самая крупная, но не лицо.
 
-    faces — функция без аргументов, возвращающая лица (чтобы искать их не больше раза за кадр).
+    faces — функция без аргументов, возвращающая лица (чтобы искать их не больше раза за кадр);
+    bg — log(B/G) кадра после баланса белого (чтобы не считать заново).
     """
     n, lab, st, _ = cv2.connectedComponentsWithStats(skin, connectivity=8)
     if n <= 1:
@@ -254,7 +319,8 @@ def select_hand(skin, bgr, faces=None):
     if not order:
         return None
     # не рука: по среднему цвету не кожа (рыжая дверь, мебель) ...
-    _, bg = chroma(bgr)
+    if bg is None:
+        _, bg = chroma(gray_world(bgr))
     order = [i for i in order if bg[lab == i].mean() >= BG_COMP_MIN] or order
     # ... или проходит через весь кадр от края до края (плечо у камеры, дверь):
     # у руки с видимой кистью один конец — кончики пальцев — внутри кадра
@@ -515,7 +581,8 @@ def cut_forearm(hand, V=None, bg_v=None):
 def segment(bgr):
     """Полная сегментация. Возвращает dict или None, если рука не найдена."""
     img = resize_work(bgr)
-    skin, thr = skin_mask(img)
+    skin, thr, wb, wb_bg = skin_mask(img, return_wb=True)
+    rg_img, _ = chroma(img)
     V, bg_v = background_brightness(img, skin)
     rest, first, best, face = skin.copy(), None, None, None
     cache = []
@@ -526,7 +593,7 @@ def segment(bgr):
         return cache[0]
 
     for _ in range(MAX_CANDIDATES):
-        cand = select_hand(rest, img, faces)
+        cand = select_hand(rest, img, faces, wb_bg)
         if cand is None:
             break
         area = np.count_nonzero(cand)
@@ -544,7 +611,7 @@ def segment(bgr):
                 rest[cand > 0] = 0
                 continue
         hand, removed, c, r = cut_forearm(refine_hand(cand, img), V, bg_v)
-        hand = fill_shadow_holes(hand, img)
+        hand = fill_shadow_holes(hand, img, rg_img)
         res = {"img": img, "skin": skin, "mask": hand, "removed": removed,
                "center": c, "radius": r, "thr": thr}
         if best is None:
@@ -556,7 +623,7 @@ def segment(bgr):
     return best
 
 
-def fill_shadow_holes(hand, bgr):
+def fill_shadow_holes(hand, bgr, rg=None):
     """Заливает дырки маски, которые по цвету — тень на коже, а не фон.
 
     Между согнутыми пальцами бывают щели в тени, которые не проходят порог кожи; внутри руки
@@ -567,7 +634,8 @@ def fill_shadow_holes(hand, bgr):
     cnts, hier = cv2.findContours(hand, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
     if hier is None or not (hier[0][:, 3] >= 0).any():
         return hand
-    rg, _ = chroma(bgr)
+    if rg is None:
+        rg, _ = chroma(bgr)
     core = cv2.erode(hand, _K5) > 0
     ring = (cv2.dilate(hand, np.ones((25, 25), np.uint8)) > 0) & (cv2.dilate(hand, _K5) == 0)
     if not core.any() or not ring.any():
