@@ -151,6 +151,9 @@ def main():
     ap.add_argument("--rebuild", action="store_true")
     ap.add_argument("--out", default="results")
     ap.add_argument("--model", default="model.joblib", help="куда сохранить итоговую модель")
+    ap.add_argument("--group-by", choices=["person", "source"], default="person",
+                    help="оценка «новый человек»: по полю <человек> в имени файла или по папке с кадрами "
+                         "(source — если в именах человек указан неверно, или чтобы проверить «новую съёмку»)")
     ap.add_argument("--skip-groups", action="store_true", help="не считать вклад групп признаков (это самая долгая часть)")
     args = ap.parse_args()
     out = Path(args.out)
@@ -162,10 +165,10 @@ def main():
     y = df["cls"].to_numpy()
     ysub = np.where(df["variant"] == "-", df["cls"], df["cls"] + ":" + df["variant"]).astype(object)
     view = (df["hand"] + "-" + df["side"]).to_numpy()
-    person = df["person"].astype(str).to_numpy()
+    person = df["person" if args.group_by == "person" else "source"].astype(str).to_numpy()
     several = len(np.unique(person)) > 1
     print(f"\nКадров: {len(y)}, признаков: {X.shape[1]}")
-    print(pd.crosstab(df["cls"], df["person"]).reindex(CLASS_ORDER).to_string(), "\n")
+    print(pd.crosstab(df["cls"], person).reindex(CLASS_ORDER).to_string(), "\n")
 
     report = []
     best_name, best_acc, best_score, best_pred, best_pred_p = None, -1, -1, None, None

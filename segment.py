@@ -24,6 +24,8 @@
    Если крупных областей несколько, каскады Хаара (Виола—Джонс) ищут лицо, и область,
    пересекающаяся с лицом, исключается. Каскады есть в пакете opencv-contrib-python;
    без него остаётся правило «самая крупная область».
+   Если рука слилась с лицом в одну область (merged_face), лицо вырезается эллипсом
+   и рука выбирается заново.
    Если рядом с рукой (щель до BRIDGE_GAP px) есть ещё крупная область кожи — кисть,
    отрезанная ремешком часов или браслетом, — области соединяются мостом.
 4. Уточнение по собственному цвету руки (refine_hand): гауссианы цвета кожи (ядро руки)
@@ -78,6 +80,8 @@ BG_COMP_MIN = -0.6      # область со средним log(B/G) после
 FACE_SECOND_FRAC = 0.3  # ищем лицо, если вторая область кожи >= этой доли от первой
 FACE_OVERLAP = 0.3      # область — лицо, если такая её доля внутри найденного лица
 FACE_SCALE = 0.5        # лица ищем на кадре, уменьшенном вдвое (быстрее в ~4 раза)
+FACE_MERGE_MIN = 100    # px: лицо, слившееся с рукой, ищем от такого размера (крупные масштабы — в разы быстрее)
+FACE_MERGE_SKIN = 0.5   # лицо слилось с кандидатом, если такая доля рамки лица — кожа кандидата
 FACE_MIN_NEIGHBORS = 8  # строже стандартных 5: профильный каскад иначе срабатывает на руках
 BRIDGE_GAP = 20         # px: максимальная щель (ремешок часов), через которую соединяем
 BRIDGE_MIN_FRAC = 0.4   # соединяем области не меньше этой доли от руки (часть за ремешком ~0.6, обрывки шарфа <= 0.21)
@@ -119,7 +123,7 @@ def face_cascades():
     return _CASCADES
 
 
-def detect_faces(bgr):
+def detect_faces(bgr, min_size=40):
     """Прямоугольники лиц (x, y, w, h): анфас, профиль и профиль на отражённом кадре.
 
     Ищем на кадре, уменьшенном вдвое (FACE_SCALE): каскады — самая дорогая часть кадра,
@@ -128,7 +132,7 @@ def detect_faces(bgr):
     small = cv2.resize(bgr, None, fx=FACE_SCALE, fy=FACE_SCALE, interpolation=cv2.INTER_AREA)
     gray = cv2.equalizeHist(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
     w_img = gray.shape[1]
-    ms = int(round(40 * FACE_SCALE))
+    ms = int(round(min_size * FACE_SCALE))
     boxes = []
     for name, casc in face_cascades():
         for (x, y, w, h) in casc.detectMultiScale(gray, 1.1, FACE_MIN_NEIGHBORS, minSize=(ms, ms)):
@@ -137,6 +141,49 @@ def detect_faces(bgr):
             for (x, y, w, h) in casc.detectMultiScale(cv2.flip(gray, 1), 1.1, FACE_MIN_NEIGHBORS, minSize=(ms, ms)):
                 boxes.append((w_img - x - w, y, w, h))
     return [tuple(int(round(v / FACE_SCALE)) for v in b) for b in boxes]
+
+
+def face_rect(shape, box):
+    """Маска прямоугольника лица с запасом: лоб, подбородок и шея — тоже кожа."""
+    x, y, w, h = box
+    m = np.zeros(shape, np.uint8)
+    cv2.rectangle(m, (int(x - 0.2 * w), int(y - 0.2 * h)), (int(x + 1.2 * w), int(y + 1.5 * h)), 255, -1)
+    return m
+
+
+def face_ellipse(shape, box):
+    """Эллипс, вписанный в face_rect: лицо с подбородком и шеей. Его вырезаем из руки, слившейся
+    с лицом, — в отличие от прямоугольника он не срезает пальцы, зашедшие в углы рамки."""
+    x, y, w, h = box
+    m = np.zeros(shape, np.uint8)
+    cx, cy = x + 0.5 * w, y + 0.65 * h
+    cv2.ellipse(m, (int(cx), int(cy)), (int(0.7 * w), int(0.85 * h)), 0, 0, 360, 255, -1)
+    return m
+
+
+def merged_face(cand, bgr, margin=20):
+    """Маска лица, которое входит в область-кандидат, или None.
+
+    Если рука касается лица или стоит вплотную к нему, кожа руки и лица — одна связная
+    область. Тогда центр ладони может оказаться на лице, а кисть отрезается как «предплечье».
+    Ищем лицо каскадами только в рамке кандидата и только крупное (FACE_MERGE_MIN):
+    так это в несколько раз дешевле поиска по всему кадру. Лицо считается слившимся,
+    если не меньше FACE_MERGE_SKIN его рамки — кожа кандидата.
+    """
+    x, y, w, h = cv2.boundingRect(cand)
+    H, W = cand.shape
+    x0, y0 = max(x - margin, 0), max(y - margin, 0)
+    x1, y1 = min(x + w + margin, W), min(y + h + margin, H)
+    if min(x1 - x0, y1 - y0) < FACE_MERGE_MIN:
+        return None
+    out = None
+    for (fx, fy, fw, fh) in detect_faces(bgr[y0:y1, x0:x1], min_size=FACE_MERGE_MIN):
+        box = (fx + x0, fy + y0, fw, fh)
+        inner = cand[box[1]:box[1] + fh, box[0]:box[0] + fw]
+        if inner.size and np.count_nonzero(inner) >= FACE_MERGE_SKIN * fw * fh:
+            r = face_ellipse(cand.shape, box)
+            out = r if out is None else out | r
+    return out
 
 
 def background_brightness(bgr, skin):
@@ -669,6 +716,7 @@ def segment(bgr):
         rg_img = np.cos(t) * rg_img + np.sin(t) * bg_img
     V, bg_v = background_brightness(img, skin)
     rest, first, best, face = skin.copy(), None, None, None
+    blocked = np.zeros(skin.shape, np.uint8)  # лица, слившиеся с рукой: в руку не возвращаем
     cache = []
 
     def faces():  # каскады Хаара — самая дорогая часть, ищем лица не больше раза за кадр
@@ -680,6 +728,13 @@ def segment(bgr):
         cand = select_hand(rest, img, faces, wb_bg)
         if cand is None:
             break
+        fm = merged_face(cand, img)
+        if fm is not None:  # вырезаем лицо из кожи и выбираем руку заново
+            blocked |= fm
+            rest[fm > 0] = 0
+            cand = select_hand(rest, img, faces, wb_bg)
+            if cand is None:
+                break
         area = np.count_nonzero(cand)
         if first is None:
             first = area
@@ -688,13 +743,16 @@ def segment(bgr):
                 break
             if face is None:  # запасной кандидат не должен быть лицом
                 face = np.zeros(skin.shape, np.uint8)
-                for (x, y, w, h) in faces():
-                    cv2.rectangle(face, (int(x - 0.2 * w), int(y - 0.2 * h)),
-                                  (int(x + 1.2 * w), int(y + 1.5 * h)), 255, -1)
+                for box in faces():
+                    face |= face_rect(skin.shape, box)
             if np.count_nonzero((cand > 0) & (face > 0)) >= FACE_OVERLAP * area:
                 rest[cand > 0] = 0
                 continue
-        hand, removed, c, r = cut_forearm(refine_hand(cand, img), V, bg_v)
+        ref = refine_hand(cand, img)
+        if blocked.any():  # уточнение по цвету не должно снова прирастить лицо
+            cut = largest_component(np.where(blocked > 0, 0, ref).astype(np.uint8))
+            ref = cut if cut is not None else ref
+        hand, removed, c, r = cut_forearm(ref, V, bg_v)
         hand = fill_shadow_holes(hand, img, rg_img)
         res = {"img": img, "skin": skin, "mask": hand, "removed": removed,
                "center": c, "radius": r, "thr": thr, "axis": angle}
