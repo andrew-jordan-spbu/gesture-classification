@@ -57,11 +57,19 @@ META = ["file", "source", "cls", "variant", "hand", "side", "person"]
 
 def build_features(roots, cache: Path, rebuild: bool):
     sources = [str(r) for r in roots]
+    files = {(str(root), f.name) for root in roots for f in Path(root).glob("*/*.jpg")}
+    missing_file = cache.with_name(cache.stem + "_no_hand.csv")  # кадры, где рука не найдена
     if cache.exists() and not rebuild:
         df = pd.read_csv(cache)
-        if "source" in df.columns and sorted(df["source"].unique()) == sorted(sources):
-            return df
-        print("Кэш признаков посчитан для других папок — считаем заново")
+        if "source" in df.columns:
+            cached = set(zip(df["source"], df["file"]))
+            if missing_file.exists():
+                m = pd.read_csv(missing_file)
+                cached |= set(zip(m["source"], m["file"]))
+            if cached == files:  # те же кадры — берём кэш; добавили или удалили кадры — считаем заново
+                return df
+        print("Кэш признаков посчитан для других кадров — считаем заново")
+    missing = []
     rows, names = [], None
     t0 = time.time()
     for root in roots:
@@ -72,11 +80,13 @@ def build_features(roots, cache: Path, rebuild: bool):
             seg = S.segment(cv2.imread(str(f)))
             if seg is None:
                 print(f"  рука не найдена: {f.name}")
+                missing.append((str(root), f.name))
                 continue
             vec, names = F.extract(seg)
             rows.append([f.name, str(root), cls, var, hand, side, person, *vec])
     df = pd.DataFrame(rows, columns=[*META, *names])
     df.to_csv(cache, index=False)
+    pd.DataFrame(missing, columns=["source", "file"]).to_csv(missing_file, index=False)
     print(f"Признаки: {len(df)} кадров x {len(names)} признаков, {time.time() - t0:.1f} с")
     return df
 
