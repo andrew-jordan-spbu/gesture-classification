@@ -62,6 +62,15 @@ WB_SAT_PCT = 80         # баланс белого — по 80% наимене�
 WB_SKIN_MARGIN = 15     # px: на столько расширяем найденную кожу, исключая её из оценки освещения
 WB_SIGMA = 0.15         # ширина окна оценки освещения (СКО гауссианы, доля ширины кадра)
 RG_MAX = 1.0            # log(R/G) после баланса белого выше — не кожа: слишком красное (R > 2.7 G; у кожи < 0.9)
+# адаптивная ось цветности (когда рука отличается от фона не краснотой)
+AXIS_ANGLES = (-60, -45, -30, -15, 0, 15, 30, 45, 60, 75)  # направления в плоскости (log R/G, log B/G), град.
+AXIS_GAIN = 0.1         # берём другую ось вместо Cr, если доля межклассовой дисперсии больше на столько
+AXIS_MIN_ANGLE = 45     # ...и она повёрнута к синему хотя бы на столько: оси ближе к красному Cr и так видит
+AXIS_STRONG_GAIN = 0.15 # ...или выигрыш так велик, что Cr явно не справился (тогда угол любой)
+AXIS_MAX_FRAC = 0.45    # по другой оси «кожа» — меньшая часть кадра
+AXIS_MIN_SEP = 0.1      # и отличается от остального кадра хотя бы на столько (в единицах log)
+AXIS_STEP = 3           # ось и η считаем по каждому 3-му пикселю по обеим осям: в 9 раз быстрее, порог тот же
+AXIS_MIN_Y = 40         # тёмные пиксели (рукав) не участвуют ни в выборе оси, ни в маске: их цветность шумная
 
 # выбор руки
 MIN_AREA_FRAC = 0.005   # минимальная доля кадра для области-кандидата
@@ -193,9 +202,69 @@ def gray_world(bgr, exclude=None):
     return np.clip(bgr.astype(np.float32) * gain, 0, 255).astype(np.uint8)
 
 
-def _skin_from_wb(wb, exclude=None):
-    """Маска кожи по Cr кадра после баланса белого и использованный порог.
+def _otsu(vals, bins=256):
+    """Порог Оцу по вещественным значениям и доля межклассовой дисперсии η = σ²_B / σ²."""
+    lo, hi = np.percentile(vals[::8] if vals.size > 8000 else vals, [0.5, 99.5])  # границы — по выборке, быстрее
+    if hi - lo < 1e-6:
+        return float(lo), 0.0
+    hist, edges = np.histogram(np.clip(vals, lo, hi), bins=bins, range=(lo, hi))
+    mids = (edges[:-1] + edges[1:]) / 2
+    w = hist / hist.sum()
+    w0 = np.cumsum(w)
+    m0 = np.cumsum(w * mids)
+    mt = m0[-1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sb = (mt * w0 - m0) ** 2 / (w0 * (1 - w0))
+    sb[~np.isfinite(sb)] = 0
+    i = int(np.argmax(sb))
+    var = float((w * (mids - mt) ** 2).sum())
+    return float(edges[i + 1]), float(sb[i] / var) if var > 0 else 0.0
 
+
+def skin_axis(wb, allowed):
+    """Ось цветности, вдоль которой кадр лучше всего делится на «кожу» и фон.
+
+    Обычно кожа краснее фона, и хватает канала Cr. Но бывает иначе: руку подсвечивает
+    холодный экран ноутбука, а стену — тёплая лампа. Тогда после баланса белого рука
+    по Cr как стена и отличается от неё синевой (log(B/G) выше). Перебираем направления
+    в плоскости (log R/G, log B/G) и для каждого считаем порог Оцу и долю межклассовой
+    дисперсии η. «Кожа» — сторона с большей проекцией, она должна быть меньшей частью
+    кадра (рука, а не стена). Возвращает (угол в градусах, порог, η) или None.
+    Всё считается по каждому AXIS_STEP-му пикселю: для порога и η этого достаточно.
+    """
+    st = AXIS_STEP
+    small = np.ascontiguousarray(wb[::st, ::st])
+    rg, bg = chroma(small)
+    y = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)[..., 0]
+    ok = allowed[::st, ::st] & (y > AXIS_MIN_Y)
+    if np.count_nonzero(ok) < 500:
+        return None
+    u, v = rg[ok], bg[ok]
+    best = None
+    for a in AXIS_ANGLES:
+        t = np.deg2rad(a)
+        proj = np.cos(t) * u + np.sin(t) * v
+        thr, eta = _otsu(proj)
+        hi = proj > thr
+        frac = hi.mean()
+        if not (0.01 < frac <= AXIS_MAX_FRAC):
+            continue
+        if proj[hi].mean() - proj[~hi].mean() < AXIS_MIN_SEP:
+            continue
+        if best is None or eta > best[2]:
+            best = (a, thr, eta)
+    return best
+
+
+def _skin_from_wb(wb, exclude=None):
+    """Маска кожи по кадру после баланса белого и использованный порог.
+
+    Основной вариант — порог Оцу по Cr. Если вдоль другой оси цветности (skin_axis) кадр
+    делится на два класса заметно лучше (η больше на AXIS_GAIN) и эта ось повёрнута к синему
+    (угол >= AXIS_MIN_ANGLE), берём её: в этом кадре рука отличается от фона не краснотой.
+    Оси ближе к красному берём, только если выигрыш очень большой (AXIS_STRONG_GAIN):
+    при небольшом выигрыше Cr такую руку и так находит, а по другой оси теряются пальцы
+    в тени (у них падает насыщенность, а не только краснота). Возвращает (маска, порог, угол оси или None для Cr).
     exclude — пиксели, которые не участвуют ни в пороге, ни в маске.
     """
     cr = cv2.GaussianBlur(cv2.cvtColor(wb, cv2.COLOR_BGR2YCrCb)[..., 1], (5, 5), 0)
@@ -205,13 +274,25 @@ def _skin_from_wb(wb, exclude=None):
         allowed &= exclude == 0
     vals = cr[allowed]
     if vals.size < 100:
-        return np.zeros(cr.shape, np.uint8), float(CR_MIN_THR)
+        return np.zeros(cr.shape, np.uint8), float(CR_MIN_THR), None
     thr, _ = cv2.threshold(vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     thr = max(thr, CR_MIN_THR)
-    mask = np.where((cr > thr) & allowed, 255, 0).astype(np.uint8)
+    st = AXIS_STEP  # η по Cr — для сравнения с другими осями
+    _, eta_cr = _otsu(cr[::st, ::st][allowed[::st, ::st]].astype(np.float32))
+    mask, angle = (cr > thr) & allowed, None
+    alt = skin_axis(wb, allowed)
+    if alt is not None and (alt[2] > eta_cr + AXIS_STRONG_GAIN
+                            or (alt[0] >= AXIS_MIN_ANGLE and alt[2] > eta_cr + AXIS_GAIN)):
+        angle, thr, _ = alt
+        t = np.deg2rad(angle)
+        rg, bg = chroma(wb)
+        y = cv2.cvtColor(wb, cv2.COLOR_BGR2YCrCb)[..., 0]
+        # тёмные пиксели (чёрный рукав) не берём: их цветность — шум, в холодном свете синеватый
+        mask = (np.cos(t) * rg + np.sin(t) * bg > thr) & allowed & (y > AXIS_MIN_Y)
+    mask = np.where(mask, 255, 0).astype(np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, _K5)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _K5)
-    return mask, thr
+    return mask, thr, angle
 
 
 def not_hand_regions(mask, bg):
@@ -245,17 +326,17 @@ def skin_mask(bgr, return_wb=False):
     (not_hand_regions), порог считается заново без них.
     С return_wb=True возвращает ещё кадр после баланса белого и его log(B/G).
     """
-    mask, _ = _skin_from_wb(gray_world(bgr))
+    mask, _, _ = _skin_from_wb(gray_world(bgr))
     k = 2 * WB_SKIN_MARGIN + 1
     wb = gray_world(bgr, exclude=cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))))
-    mask, thr = _skin_from_wb(wb)
+    mask, thr, angle = _skin_from_wb(wb)
     _, wb_bg = chroma(wb)
     # крупные области, которые заведомо не рука (дверь, плечо у камеры), убираем из гистограммы
     # и считаем порог заново: иначе они тянут порог Оцу вверх, и светлая кисть под него не попадает
     bad = not_hand_regions(mask, wb_bg)
     if bad.any():
-        mask, thr = _skin_from_wb(wb, exclude=cv2.dilate(bad, _K5))
-    return (mask, thr, wb, wb_bg) if return_wb else (mask, thr)
+        mask, thr, angle = _skin_from_wb(wb, exclude=cv2.dilate(bad, _K5))
+    return (mask, thr, wb, wb_bg, angle) if return_wb else (mask, thr)
 
 
 def refine_hand(hand, bgr):
@@ -581,8 +662,11 @@ def cut_forearm(hand, V=None, bg_v=None):
 def segment(bgr):
     """Полная сегментация. Возвращает dict или None, если рука не найдена."""
     img = resize_work(bgr)
-    skin, thr, wb, wb_bg = skin_mask(img, return_wb=True)
-    rg_img, _ = chroma(img)
+    skin, thr, wb, wb_bg, angle = skin_mask(img, return_wb=True)
+    rg_img, bg_img = chroma(img)
+    if angle is not None:  # кожа отличается от фона не по log(R/G), а по проекции на ось angle
+        t = np.deg2rad(angle)
+        rg_img = np.cos(t) * rg_img + np.sin(t) * bg_img
     V, bg_v = background_brightness(img, skin)
     rest, first, best, face = skin.copy(), None, None, None
     cache = []
@@ -613,7 +697,7 @@ def segment(bgr):
         hand, removed, c, r = cut_forearm(refine_hand(cand, img), V, bg_v)
         hand = fill_shadow_holes(hand, img, rg_img)
         res = {"img": img, "skin": skin, "mask": hand, "removed": removed,
-               "center": c, "radius": r, "thr": thr}
+               "center": c, "radius": r, "thr": thr, "axis": angle}
         if best is None:
             best = res
         if border_contact(hand) <= BORDER_CUT * r:
